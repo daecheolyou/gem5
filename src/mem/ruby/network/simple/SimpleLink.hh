@@ -85,6 +85,8 @@ class SimpleIntLink : public BasicIntLink
     void print(std::ostream& out) const;
 
     int m_bw_multiplier;
+    // All vnets share the bandwidth of the link (see SimpleLink.py)
+    bool m_serialize_vnets;
     const std::vector<MessageBuffer*> m_buffers;
 };
 

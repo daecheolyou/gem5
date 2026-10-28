@@ -58,6 +58,15 @@ class SimpleIntLink(BasicIntLink):
     cxx_header = "mem/ruby/network/simple/SimpleLink.hh"
     cxx_class = "gem5::ruby::SimpleIntLink"
 
+    # When the network has physical vnets (physical_vnets_channels), every
+    # vnet has its own channel(s) in a link. If this is set, the link is
+    # instead a single channel that the messages of all the vnets share, and
+    # whose bandwidth is bandwidth_factor (bytes per cycle). It models links
+    # that serialize all the channels, like chip-to-chip interfaces.
+    serialize_vnets = Param.Bool(
+        False, "All the vnets share the bandwidth of the link"
+    )
+
     # Buffers for this internal link.
     # One buffer is allocated per vnet when setup_buffers is called.
     # These are created by setup_buffers and the user should not
@@ -84,7 +93,10 @@ class SimpleIntLink(BasicIntLink):
         # X will available for enqueuing another message at cycle X+1. So
         # for a 1 cy enqueue latency, 2 entries are needed. For any latency,
         # the size should be at least latency+1.
-        if len(network.physical_vnets_channels) != 0:
+        if (
+            len(network.physical_vnets_channels) != 0
+            and not self.serialize_vnets
+        ):
             assert len(network.physical_vnets_channels) == int(
                 network.number_of_virtual_networks
             )

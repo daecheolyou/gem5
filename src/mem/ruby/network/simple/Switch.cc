@@ -89,13 +89,17 @@ Switch::addOutPort(std::string link_name,
                    Cycles link_latency, int link_weight,
                    int bw_multiplier,
                    bool is_external,
-                   PortDirection dst_inport)
+                   PortDirection dst_inport,
+                   bool serialize_vnets)
 {
     const std::vector<int> &physical_vnets_channels =
         m_network_ptr->params().physical_vnets_channels;
 
-    // Create a throttle
-    if (physical_vnets_channels.size() > 0 && !out.empty()) {
+    // Create a throttle. A link that serializes the vnets (e.g., a
+    // chip-to-chip link) does not get one channel per vnet: all the vnets
+    // share the bandwidth of the link even if the network has physical vnets
+    if (physical_vnets_channels.size() > 0 && !out.empty() &&
+        !serialize_vnets) {
         // Assign a different bandwith for each vnet channel if specified by
         // physical_vnets_bandwidth, otherwise all channels use bw_multiplier
         std::vector<int> physical_vnets_bandwidth =

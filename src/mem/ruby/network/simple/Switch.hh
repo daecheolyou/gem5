@@ -96,7 +96,8 @@ class Switch : public BasicRouter
                     const NetDest& routing_table_entry,
                     Cycles link_latency, int link_weight, int bw_multiplier,
                     bool is_external,
-                    PortDirection dst_inport = "");
+                    PortDirection dst_inport = "",
+                    bool serialize_vnets = false);
 
     const statistics::Formula & getMsgCount(unsigned int type) const
     { return *(switchStats.m_msg_counts[type]); }

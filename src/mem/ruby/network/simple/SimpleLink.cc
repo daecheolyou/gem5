@@ -65,6 +65,7 @@ SimpleExtLink::print(std::ostream& out) const
 SimpleIntLink::SimpleIntLink(const Params &p)
     : BasicIntLink(p),
       m_bw_multiplier(p.bandwidth_factor),
+      m_serialize_vnets(p.serialize_vnets),
       m_buffers(p.buffers)
 {
 

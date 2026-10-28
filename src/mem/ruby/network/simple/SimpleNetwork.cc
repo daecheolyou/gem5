@@ -161,7 +161,8 @@ SimpleNetwork::makeInternalLink(SwitchID src, SwitchID dest, BasicLink* link,
                                 simple_link->m_weight,
                                 simple_link->m_bw_multiplier,
                                 false,
-                                dst_inport);
+                                dst_inport,
+                                simple_link->m_serialize_vnets);
 
     for (auto buffer : simple_link->m_buffers) {
         buffer->setIntLink(simple_link);
