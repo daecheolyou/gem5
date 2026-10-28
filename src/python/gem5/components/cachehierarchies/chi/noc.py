@@ -46,6 +46,43 @@ from typing import (
 
 
 @dataclass
+class C2C_Link_Params:
+    """
+    A chip-to-chip (C2C/D2D) link between two routers. The link serializes all
+    the CHI channels (req, snp, rsp, dat): they share the bandwidth of one
+    interface, unlike the links inside a chip, which have separate channels.
+    The interface is narrower than the NoC and runs at a higher clock, like a
+    SerDes. Its bandwidth is width x clock.
+
+    :param latency_ns: link latency in nanoseconds (wires, PHY and package).
+        It does not depend on the clock of the network.
+    :param width: data width of the interface in bytes per cycle of its clock.
+    :param clock: clock of the interface (e.g., "16GHz").
+    :param weight: routing weight. None keeps the weight of the mesh link
+        between the routers; it is required if the routers are not neighbors
+        in the mesh.
+    :param serdes_latency: latency in cycles of the serializer and of the
+        deserializer at each end of the link (the logic of the link
+        controller). Only used by Garnet.
+    :param cdc_latency: latency in cycles of the clock domain crossing at each
+        end of the link. Only used by Garnet.
+
+    SimpleNetwork has no flits and no clock for the links: the bandwidth of
+    the link is width x clock, converted to bytes per cycle of the network
+    clock. Garnet models the interface: the link has this width and clock, and
+    a SerDes unit (with a clock domain crossing) at each end converts the flits
+    of the NoC.
+    """
+
+    latency_ns: float = 10.0
+    width: int = 8
+    clock: str = "16GHz"
+    weight: int | None = None
+    serdes_latency: int = 1
+    cdc_latency: int = 1
+
+
+@dataclass
 class NoC_Params:
     """
     Default parameters for the interconnect. The value of data_width is
@@ -76,3 +113,15 @@ class NoC_Params:
     custom_links: dict[tuple[int, int], tuple[int | None, int]] = field(
         default_factory=dict
     )
+    # Map of (src,dst) -> C2C_Link_Params or None. Routers src and dst are
+    # connected by a chip-to-chip link: like a custom link, but all the
+    # channels share the bandwidth of the link. None uses c2c_default. The
+    # parameters apply in both directions unless both (src,dst) and (dst,src)
+    # are present. A router pair can not be both a custom link and a C2C link.
+    # If it is None (default), a topology of two NUMA nodes gets two C2C links
+    # between the NUMA nodes: the two pairs in the middle of the neighbor
+    # routers of different NUMA nodes (ordered by router id). Use {} for no
+    # C2C link.
+    c2c_links: dict[tuple[int, int], C2C_Link_Params | None] | None = None
+    # Parameters of the C2C links that do not specify them
+    c2c_default: C2C_Link_Params = field(default_factory=C2C_Link_Params)

@@ -215,6 +215,15 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
     def get_coherence_protocol(self):
         return CoherenceProtocol.CHI
 
+    @staticmethod
+    def _get_network_clock_period(board: AbstractBoard) -> float:
+        """Period in seconds of the clock of the network (the board clock)."""
+        clock = board.get_clock_domain().clock
+        if isinstance(clock, (list, tuple)) or hasattr(clock, "__getitem__"):
+            clock = clock[0]
+        return float(clock.period.value)
+
+    @overrides(AbstractCacheHierarchy)
     @overrides(AbstractCacheHierarchy)
     def incorporate_cache(self, board: AbstractBoard) -> None:
         super().incorporate_cache(board)
@@ -224,6 +233,7 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
         self.ruby_system.network = CustomMesh(
             ruby_system=self.ruby_system,
             noc_params=self._noc_params,
+            clock_period=self._get_network_clock_period(board),
         )
 
         self.ruby_system.network.physical_vnets_channels = [

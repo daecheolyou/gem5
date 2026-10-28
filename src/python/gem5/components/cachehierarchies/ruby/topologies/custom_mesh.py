@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Hyundai Motor Company. All rights reserved.
 # Copyright (c) 2026 Arm Limited
 # All rights reserved.
 #
@@ -55,6 +56,7 @@ from m5.util import (
     fatal,
     warn,
 )
+from m5.util.convert import toFrequency
 from m5.util.custom_mesh_dot_writer import generate_dot
 
 from ...address_hash import (
@@ -99,8 +101,16 @@ class NoC_Params(CHI_NoC_Params):
 class CustomMesh(SimpleNetwork):
     """Custom mesh topology for CHI stdlib cache hierarchies."""
 
-    def __init__(self, ruby_system, noc_params: NoC_Params):
+    def __init__(
+        self,
+        ruby_system,
+        noc_params: NoC_Params,
+        clock_period: float | None = None,
+    ):
         super().__init__()
+        # Period in seconds of the clock of the network. It converts the
+        # latency of the C2C links, which is in nanoseconds, to cycles
+        self._clock_period = clock_period
         self.netifs = []
 
         # TODO: These should be in a base class.
@@ -126,6 +136,8 @@ class CustomMesh(SimpleNetwork):
             self._custom_links[(int(src), int(dst))] = (weight, latency)
             if (dst, src) not in noc_params.custom_links:
                 self._custom_links[(int(dst), int(src))] = (weight, latency)
+        self._noc_params = noc_params
+        self._c2c_links = {}
         self._pairing = noc_params.pairing
 
         # Keep aligned with CustomMesh in configs/topologies for non-garnet use.
@@ -134,6 +146,118 @@ class CustomMesh(SimpleNetwork):
         self._link_count = 0
         self._int_links = []
         self._ext_links = []
+
+    def _default_c2c_links(self, node_groups):
+        """
+        The default C2C links of a topology of two NUMA nodes: the two pairs
+        in the middle of the neighbor routers that belong to different NUMA
+        nodes (all of them if there are two or fewer), ordered by router id.
+        The NUMA node of a router is the one of the nodes placed on it.
+        Returns {} if there is no such pair.
+        """
+        router_numa = {}
+        for nodes, params in node_groups:
+            if params is None or params.numa_nodes is None:
+                continue
+            routers = params.router_list
+            per_router = params.num_nodes_per_router
+            for idx in range(len(nodes)):
+                router = int(
+                    routers[
+                        idx // per_router if per_router else idx % len(routers)
+                    ]
+                )
+                numa = params.numa_nodes[idx]
+                if router_numa.setdefault(router, numa) != numa:
+                    return {}
+        if len(set(router_numa.values())) != 2:
+            return {}
+        cols = self._num_cols
+        boundary = []
+        for router in sorted(router_numa):
+            col = router % cols
+            for neighbor in (
+                router + 1 if col + 1 < cols else None,
+                router + cols,
+            ):
+                if (
+                    neighbor in router_numa
+                    and router_numa[neighbor] != router_numa[router]
+                    and (router, neighbor) not in self._custom_links
+                    and (neighbor, router) not in self._custom_links
+                ):
+                    boundary.append((router, neighbor))
+        if len(boundary) > 2:
+            middle = len(boundary) // 2
+            boundary = boundary[middle - 1 : middle + 1]
+        return {pair: None for pair in boundary}
+
+    def _network_clock_period(self, src, dst):
+        if self._clock_period is None:
+            raise ValueError(
+                "The clock of the network is needed to configure the C2C "
+                f"link ({src}, {dst})."
+            )
+        return self._clock_period
+
+    def _c2c_latency_cycles(self, src, dst, c2c):
+        """Latency of a C2C link in cycles of the clock of the network."""
+        period = self._network_clock_period(src, dst)
+        exact = c2c.latency_ns * 1e-9 / period
+        cycles = max(1, round(exact))
+        if abs(cycles - exact) > 0.01 * exact:
+            warn(
+                f"C2C link ({src}, {dst}): {c2c.latency_ns} ns is "
+                f"{exact:.2f} network cycles, rounded to {cycles}."
+            )
+        return cycles
+
+    def _c2c_bytes_per_cycle(self, src, dst, c2c):
+        """Bandwidth of a C2C link (width x clock) in bytes per network cycle"""
+        exact = (
+            c2c.width
+            * toFrequency(c2c.clock)
+            * self._network_clock_period(src, dst)
+        )
+        bytes_per_cycle = max(1, round(exact))
+        if abs(bytes_per_cycle - exact) > 0.01 * exact:
+            warn(
+                f"C2C link ({src}, {dst}): {c2c.width} B at {c2c.clock} is "
+                f"{exact:.2f} B per network cycle, rounded to "
+                f"{bytes_per_cycle}."
+            )
+        return bytes_per_cycle
+
+    def _setup_c2c_links(self, node_groups):
+        noc_params = self._noc_params
+        requested = noc_params.c2c_links
+        if requested is None:
+            requested = self._default_c2c_links(node_groups)
+        resolved = {
+            (int(src), int(dst)): (
+                noc_params.c2c_default if c2c is None else c2c
+            )
+            for (src, dst), c2c in requested.items()
+        }
+        for (src, dst), c2c in resolved.items():
+            latency = self._c2c_latency_cycles(src, dst, c2c)
+            if c2c.width <= 0:
+                raise ValueError(
+                    f"C2C link ({src}, {dst}) needs a positive width."
+                )
+            for pair in ((src, dst), (dst, src)):
+                if pair in noc_params.custom_links:
+                    raise ValueError(
+                        f"Routers {pair} are both in custom_links and "
+                        "c2c_links."
+                    )
+            self._c2c_links[(src, dst)] = c2c
+            if (dst, src) not in resolved:
+                self._c2c_links[(dst, src)] = c2c
+            # A C2C link is created like a custom link
+            self._custom_links[(src, dst)] = (c2c.weight, latency)
+            if (dst, src) not in resolved:
+                self._custom_links[(dst, src)] = (c2c.weight, latency)
 
     def _check_router_id(self, router_id: int, node_type: CHI_NodeType):
         if router_id < 0 or router_id >= self._num_mesh_routers:
@@ -150,6 +274,18 @@ class CustomMesh(SimpleNetwork):
         dst_node: int,
         dst_port: str | None,
     ):
+        # A C2C link has a single channel for all the vnets
+        c2c = self._c2c_links.get((src_node, dst_node))
+        extra = (
+            {
+                "serialize_vnets": True,
+                "bandwidth_factor": self._c2c_bytes_per_cycle(
+                    src_node, dst_node, c2c
+                ),
+            }
+            if c2c is not None
+            else {}
+        )
         self._int_links.append(
             SimpleIntLink(
                 link_id=self._link_count,
@@ -158,6 +294,7 @@ class CustomMesh(SimpleNetwork):
                 dst_inport=dst_port,
                 latency=latency,
                 weight=weight,
+                **extra,
             )
         )
         self._link_count += 1
@@ -514,6 +651,10 @@ class CustomMesh(SimpleNetwork):
         rni: tuple[Sequence[Any], Node_Params] | None = None,
         lcn: tuple[Sequence[Any], Node_Params] | None = None,
     ):
+        self._setup_c2c_links(
+            [(g[0], g[1]) for g in (rnf, hnf, snf, snf_boot, rni, lcn) if g]
+        )
+
         # Create all mesh routers.
         self._routers = [
             Switch(
