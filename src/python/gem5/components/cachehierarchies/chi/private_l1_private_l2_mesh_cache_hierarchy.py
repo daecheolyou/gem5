@@ -34,6 +34,7 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import math
 from dataclasses import dataclass
 from typing import (
     List,
@@ -90,6 +91,10 @@ from .nodes.hnf import (
 )
 from .nodes.l1_cache import L1CacheController
 from .nodes.l2_cache import L2CacheController
+from .nodes.lcn import (
+    CHI_LCN,
+    CHI_LCNController,
+)
 from .nodes.memory_controller import MemoryController
 from .nodes.rnf import (
     CHI_RNF,
@@ -117,6 +122,7 @@ class _NumaLayout:
     hnf: list[int]
     snf: list[int]
     rni: list[int]
+    lcn: list[int]
 
 
 class PrivateL1PrivateL2MeshCacheHierarchy(
@@ -138,6 +144,20 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
     * Every NUMA node has its own HNFs (interleaved over the ranges of the
       node with the address hash of the NoC parameters, ``hnf_hash``) and
       SNFs.
+    * When there is more than one NUMA node, local coherency nodes (LCN,
+      ``CHI_NodeType.CHI_LCN``) can be added. Without LCNs, the request nodes
+      access the HNFs of the remote NUMA nodes directly. With LCNs, the LCNs
+      and the HNFs of the NUMA node are the downstream of the request nodes
+      of the NUMA node. The LCNs own the ranges of all the *remote* NUMA
+      nodes: they cache remote data and filter snoops to remote nodes.
+      See ``CHI_LCNController``. A NUMA node has either:
+
+      - a single LCN that owns all the remote ranges, or
+      - one LCN per HNF. The LCNs are sliced like the HNFs, so the i-th LCN of
+        a NUMA node owns the remote addresses that the i-th HNF of the NUMA
+        node would own if they were local, i.e., the HNF and the LCN with the
+        same index form a HN-S. Place both in the same router in the
+        topology config to model it. ``lcn_size`` is the size of each LCN.
     """
 
     def __init__(
@@ -149,7 +169,14 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
         l2_size: str,
         l2_assoc: int,
         noc_params: CustomMeshNoC_Params,
+        lcn_size: str = "4MiB",
+        lcn_assoc: int = 16,
     ):
+        """
+        :param lcn_size: The size of the cache of each local coherency node.
+                         Only used when the nodes are split in NUMA nodes.
+        :param lcn_assoc: The associativity of the LCN cache.
+        """
         AbstractRubyCacheHierarchy.__init__(self=self)
         AbstractTwoLevelCacheHierarchy.__init__(
             self,
@@ -163,6 +190,8 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
 
         self._noc_params = noc_params
         self._node_params: dict[CHI_NodeType, Node_Params] = {}
+        self._lcn_size = lcn_size
+        self._lcn_assoc = lcn_assoc
         self._numa: _NumaLayout | None = None
 
     def add_nodes(self, node_params: Node_Params):
@@ -225,6 +254,7 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
         snf_params = self._get_node_params(CHI_NodeType.CHI_SNF_MainMem)
         snf_boot_params = self._get_node_params(CHI_NodeType.CHI_SNF_BootMem)
         rni_params = self._get_node_params(CHI_NodeType.CHI_RNI_DMA)
+        lcn_params = self._get_node_params(CHI_NodeType.CHI_LCN)
 
         self._numa = self._create_numa_layout(
             board,
@@ -232,6 +262,7 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
             hnf_params,
             snf_params,
             rni_params,
+            lcn_params,
         )
 
         num_hnfs = hnf_params.num_nodes()
@@ -282,6 +313,12 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
         hnf_nodes = self._create_hnfs(board, num_hnfs)
         self.hnf_nodes = hnf_nodes
 
+        # The LCNs have the HNFs of the other NUMA nodes as downstream
+        lcn_nodes = []
+        if lcn_params is not None:
+            lcn_nodes = self._create_lcns(board)
+            self.lcn_nodes = lcn_nodes
+
         # Create one core cluster with a split I/D cache for each core
         rnf_nodes = self._create_rnfs(board, cores, num_rnfs)
         self.rnf_nodes = rnf_nodes
@@ -301,6 +338,7 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
             snf=(snf_nodes, snf_params),
             snf_boot=(snf_boot_nodes, snf_boot_params),
             rni=(rni_nodes, rni_params),
+            lcn=(lcn_nodes, lcn_params),
         )
 
         self._configure_controllers(
@@ -309,6 +347,7 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
             (snf_nodes, snf_params),
             (snf_boot_nodes, snf_boot_params),
             (rni_nodes, rni_params),
+            (lcn_nodes, lcn_params),
         )
 
         self.ruby_system.network.setup_buffers()
@@ -400,6 +439,7 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
         hnf_params: Node_Params,
         snf_params: Node_Params,
         rni_params: Node_Params | None,
+        lcn_params: Node_Params | None,
     ) -> _NumaLayout | None:
         """Validate the NUMA configuration of the nodes, if any.
 
@@ -407,7 +447,9 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
                   NUMA nodes.
         """
         mandatory = (rnf_params, hnf_params, snf_params)
-        if not any(p.numa_nodes is not None for p in mandatory):
+        if lcn_params is None and not any(
+            p.numa_nodes is not None for p in mandatory
+        ):
             return None
 
         if any(p.numa_nodes is None for p in mandatory):
@@ -416,7 +458,7 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
                 "for the RNF, HNF and SNF_MainMem nodes."
             )
 
-        optional = (rni_params,)
+        optional = (rni_params, lcn_params)
         for params in mandatory + tuple(p for p in optional if p):
             if params.numa_nodes is None:
                 continue
@@ -450,6 +492,28 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
                         f"{params.node_type.name} node."
                     )
 
+        if lcn_params is not None and lcn_params.numa_nodes is None:
+            raise ValueError("Node_Params.numa_nodes must be set for CHI_LCN.")
+        if num_numa_nodes > 1 and lcn_params is not None:
+            # A NUMA node has either a single LCN, or one LCN per HNF (the
+            # LCNs are sliced like the HNFs, i.e., the HNFs and the LCNs are
+            # HN-S nodes)
+            lcn_numa_nodes = [int(n) for n in lcn_params.numa_nodes]
+            hnf_numa_nodes = [int(n) for n in hnf_params.numa_nodes]
+            for numa_node in range(num_numa_nodes):
+                num_lcns = lcn_numa_nodes.count(numa_node)
+                num_hnfs = hnf_numa_nodes.count(numa_node)
+                if num_lcns not in (1, num_hnfs):
+                    raise ValueError(
+                        f"NUMA node {numa_node} has {num_lcns} CHI_LCN nodes. "
+                        "It must have either a single one or one per HNF "
+                        f"({num_hnfs})."
+                    )
+        elif lcn_params is not None:
+            raise ValueError(
+                "CHI_LCN nodes are only valid with more than one NUMA node."
+            )
+
         mem_ranges = list(board.get_mem_ranges())
         memory_ranges = self._get_numa_memory_ranges(
             board, mem_ranges, num_numa_nodes
@@ -476,6 +540,7 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
             hnf=numa_nodes_of(hnf_params),
             snf=numa_nodes_of(snf_params),
             rni=numa_nodes_of(rni_params),
+            lcn=numa_nodes_of(lcn_params),
         )
 
     @staticmethod
@@ -577,6 +642,94 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
         # Boot memory belongs to NUMA node 0
         return nodes + (boot_nodes if numa_node == 0 else [])
 
+    def _get_local_downstream_nodes(
+        self, numa_node: int | None, hnf_nodes: list
+    ) -> list:
+        """Downstream of a request node: the HNFs and the LCN of its NUMA
+        node. Without NUMA nodes, this is all the HNFs."""
+        if (
+            self._numa is None
+            or numa_node is None
+            or not getattr(self, "lcn_nodes", [])
+        ):
+            return hnf_nodes
+        local_hnfs = [
+            hnf
+            for hnf, hnf_numa_node in zip(hnf_nodes, self._numa.hnf)
+            if hnf_numa_node == numa_node
+        ]
+        local_lcns = [
+            lcn
+            for lcn, lcn_numa_node in zip(
+                getattr(self, "lcn_nodes", []), self._numa.lcn
+            )
+            if lcn_numa_node == numa_node
+        ]
+        return local_hnfs + local_lcns
+
+    def _create_lcns(self, board: AbstractBoard) -> list[CHI_LCN]:
+        """Create the LCNs of every NUMA node.
+
+        The LCNs of a NUMA node share the memory ranges of all the other NUMA
+        nodes, interleaved in the same way as the HNFs of the NUMA node when
+        there is one LCN per HNF. All of them have the HNFs of the other NUMA
+        nodes as downstream.
+        """
+        if self._numa is None:
+            raise ValueError("CHI_LCN nodes require NUMA nodes.")
+
+        line_size = board.get_cache_line_size()
+        block_size_bits = int(math.log(line_size, 2))
+        lcns = []
+        for lcn_idx, lcn_numa_node in enumerate(self._numa.lcn):
+            remote_ranges = [
+                r
+                for numa_node, ranges in enumerate(self._numa.node_ranges)
+                if numa_node != lcn_numa_node
+                for r in ranges
+            ]
+            # Index among the LCNs of the same NUMA node
+            num_in_node = self._numa.lcn.count(lcn_numa_node)
+            idx_in_node = self._numa.lcn[:lcn_idx].count(lcn_numa_node)
+            remote_ranges = BaseDirectory.create_addr_ranges(
+                num_directories=num_in_node,
+                dir_idx=idx_in_node,
+                mem_ranges=remote_ranges,
+                cache_line_size=line_size,
+                hashing_class=self._noc_params.hnf_hash,
+            )
+            cache = RubyCache(
+                size=self._lcn_size,
+                assoc=self._lcn_assoc,
+                dataAccessLatency=10,
+                tagAccessLatency=2,
+                # Skip the interleaving bits
+                start_index_bit=block_size_bits
+                + int(math.log(num_in_node, 2)),
+            )
+            controller = CHI_LCNController(
+                network=self.ruby_system.network,
+                cache_line_size=line_size,
+                clk_domain=board.get_clock_domain(),
+                cache=cache,
+                addr_ranges=remote_ranges,
+            )
+            controller.ruby_system = self.ruby_system
+
+            lcn = CHI_LCN(self.ruby_system, controller)
+            lcn.setDownstreamNodes(
+                [
+                    hnf
+                    for hnf, hnf_numa_node in zip(
+                        self.hnf_nodes, self._numa.hnf
+                    )
+                    if hnf_numa_node != lcn_numa_node
+                ]
+            )
+            lcns.append(lcn)
+
+        return lcns
+
     def _create_hnfs(
         self, board: AbstractBoard, num_hnfs: int
     ) -> list[CHI_HNF]:
@@ -672,9 +825,13 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
             dcache.downstream_destinations = [l2]
             icache.downstream_destinations = [l2]
 
+            numa_node = None
             if self._numa is not None:
-                core.set_numa_node_id(self._numa.rnf[core_num])
-            rnf.setDownstreamNodes(self.hnf_nodes)
+                numa_node = self._numa.rnf[core_num]
+                core.set_numa_node_id(numa_node)
+            rnf.setDownstreamNodes(
+                self._get_local_downstream_nodes(numa_node, self.hnf_nodes)
+            )
 
             rnfs.append(rnf)
 
@@ -791,7 +948,12 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
             )
 
             rni = CHI_RNI_DMA(self.ruby_system, ctrl)
-            rni.setDownstreamNodes(self.hnf_nodes)
+            rni.setDownstreamNodes(
+                self._get_local_downstream_nodes(
+                    self._numa.rni[i] if self._numa is not None else None,
+                    self.hnf_nodes,
+                )
+            )
 
             rnis.append(rni)
 

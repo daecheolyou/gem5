@@ -66,6 +66,8 @@ class PrivateL1PrivateL2SharedL3MeshCacheHierarchy(
         l3_assoc: int,
         noc_params: CustomMeshNoC_Params,
         l3_index_start_bit: int | None = None,
+        lcn_size: str = "4MiB",
+        lcn_assoc: int = 16,
     ):
         super().__init__(
             l1i_size=l1i_size,
@@ -75,6 +77,8 @@ class PrivateL1PrivateL2SharedL3MeshCacheHierarchy(
             l2_size=l2_size,
             l2_assoc=l2_assoc,
             noc_params=noc_params,
+            lcn_size=lcn_size,
+            lcn_assoc=lcn_assoc,
         )
         self._l3_size = l3_size
         self._l3_assoc = l3_assoc

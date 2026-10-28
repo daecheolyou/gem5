@@ -161,6 +161,7 @@ class CHI_NodeType(Enum):
     CHI_SNF_BootMem = 5
     CHI_RNI_DMA = 6
     CHI_RNI_IO = 7
+    CHI_LCN = 8
 
 
 @dataclass(kw_only=True)

@@ -512,6 +512,7 @@ class CustomMesh(SimpleNetwork):
         snf: tuple[Sequence[Any], Node_Params] | None = None,
         snf_boot: tuple[Sequence[Any], Node_Params] | None = None,
         rni: tuple[Sequence[Any], Node_Params] | None = None,
+        lcn: tuple[Sequence[Any], Node_Params] | None = None,
     ):
         # Create all mesh routers.
         self._routers = [
@@ -541,7 +542,7 @@ class CustomMesh(SimpleNetwork):
         self._make_custom_mesh()
 
         # Place nodes using only provided (nodes, node_params) tuples.
-        for node_group in (rnf, hnf, snf, snf_boot, rni):
+        for node_group in (rnf, hnf, snf, snf_boot, rni, lcn):
             if node_group is None:
                 continue
             nodes, nodes_params = node_group
