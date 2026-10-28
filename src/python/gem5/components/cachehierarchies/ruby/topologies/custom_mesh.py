@@ -47,10 +47,18 @@ from typing import (
 )
 
 from m5.objects import (
+    GarnetExtLink,
+    GarnetIntLink,
+    GarnetNetwork,
+    GarnetNetworkInterface,
+    GarnetRouter,
+    NetworkBridge,
     SimpleExtLink,
     SimpleIntLink,
     SimpleNetwork,
+    SrcClockDomain,
     Switch,
+    VoltageDomain,
 )
 from m5.util import (
     fatal,
@@ -88,6 +96,38 @@ def load_topology_config(topology_path: str):
     return module
 
 
+@dataclass
+class Garnet_Params:
+    """
+    Parameters of the Garnet network (see NoC_Params.garnet).
+
+    :param flit_size: width in bytes of the routers and of the links between
+        them. A link carries one flit per cycle. None uses the width of a
+        whole data message (NoC_Params.cntrl_msg_size +
+        NoC_Params.data_width), like the Arm CMN, where the control fields of
+        a channel have their own wires next to the payload: every message is
+        a single flit and every channel moves a message per cycle, as in the
+        SimpleNetwork.
+    :param vcs_per_vnet: virtual channels per virtual network (CHI channel).
+    :param per_vnet_links: create one link per CHI channel (req, snp, rsp,
+        dat) between connected routers, like the separate physical channels
+        of the Arm CMN. Otherwise all channels share one link per direction.
+        The chip-to-chip links are always shared (see C2C_Link_Params).
+    :param per_vnet_node_links: if per_vnet_links is set, also create one
+        link per CHI channel between a node and its router. Otherwise a node
+        has a single link to its router for all the channels, which then
+        limits the node to one flit per cycle in each direction.
+    :param deadlock_threshold: cycles without progress after which Garnet
+        reports a deadlock.
+    """
+
+    flit_size: int | None = None
+    vcs_per_vnet: int = 4
+    per_vnet_links: bool = True
+    per_vnet_node_links: bool = True
+    deadlock_threshold: int = 50000
+
+
 @dataclass(kw_only=True)
 class NoC_Params(CHI_NoC_Params):
     """NoC defaults specialized for the stdlib CustomMesh topology."""
@@ -96,18 +136,24 @@ class NoC_Params(CHI_NoC_Params):
     num_cols: int = 0
     pairing: Sequence[Any] | None = None
     hnf_hash: type[AddressHash] = ConsecutiveAddressHash
+    # Use the Garnet network, configured by these parameters, instead of the
+    # (default) SimpleNetwork
+    garnet: Garnet_Params | None = None
 
 
-class CustomMesh(SimpleNetwork):
-    """Custom mesh topology for CHI stdlib cache hierarchies."""
+class _CustomMeshBuilder:
+    """
+    Builds the routers and links of a custom mesh. It is shared by the
+    networks (CustomMesh, GarnetCustomMesh), which provide the router and link
+    objects with the _make_* and _add_* methods.
+    """
 
-    def __init__(
+    def _init_mesh(
         self,
         ruby_system,
         noc_params: NoC_Params,
         clock_period: float | None = None,
     ):
-        super().__init__()
         # Period in seconds of the clock of the network. It converts the
         # latency of the C2C links, which is in nanoseconds, to cycles
         self._clock_period = clock_period
@@ -201,32 +247,16 @@ class CustomMesh(SimpleNetwork):
         return self._clock_period
 
     def _c2c_latency_cycles(self, src, dst, c2c):
-        """Latency of a C2C link in cycles of the clock of the network."""
-        period = self._network_clock_period(src, dst)
+        """Latency of a C2C link in cycles of the clock of the link."""
+        period = self._c2c_link_clock_period(src, dst, c2c)
         exact = c2c.latency_ns * 1e-9 / period
         cycles = max(1, round(exact))
         if abs(cycles - exact) > 0.01 * exact:
             warn(
                 f"C2C link ({src}, {dst}): {c2c.latency_ns} ns is "
-                f"{exact:.2f} network cycles, rounded to {cycles}."
+                f"{exact:.2f} cycles of the link clock, rounded to {cycles}."
             )
         return cycles
-
-    def _c2c_bytes_per_cycle(self, src, dst, c2c):
-        """Bandwidth of a C2C link (width x clock) in bytes per network cycle"""
-        exact = (
-            c2c.width
-            * toFrequency(c2c.clock)
-            * self._network_clock_period(src, dst)
-        )
-        bytes_per_cycle = max(1, round(exact))
-        if abs(bytes_per_cycle - exact) > 0.01 * exact:
-            warn(
-                f"C2C link ({src}, {dst}): {c2c.width} B at {c2c.clock} is "
-                f"{exact:.2f} B per network cycle, rounded to "
-                f"{bytes_per_cycle}."
-            )
-        return bytes_per_cycle
 
     def _setup_c2c_links(self, node_groups):
         noc_params = self._noc_params
@@ -272,32 +302,25 @@ class CustomMesh(SimpleNetwork):
         weight: int,
         src_node: int,
         dst_node: int,
+        src_port: str | None,
         dst_port: str | None,
     ):
-        # A C2C link has a single channel for all the vnets
-        c2c = self._c2c_links.get((src_node, dst_node))
-        extra = (
-            {
-                "serialize_vnets": True,
-                "bandwidth_factor": self._c2c_bytes_per_cycle(
-                    src_node, dst_node, c2c
-                ),
-            }
-            if c2c is not None
-            else {}
+        self._add_int_links(
+            latency,
+            weight,
+            self._routers[src_node],
+            self._routers[dst_node],
+            src_port,
+            dst_port,
+            self._c2c_links.get((src_node, dst_node)),
         )
-        self._int_links.append(
-            SimpleIntLink(
-                link_id=self._link_count,
-                src_node=self._routers[src_node],
-                dst_node=self._routers[dst_node],
-                dst_inport=dst_port,
-                latency=latency,
-                weight=weight,
-                **extra,
-            )
-        )
-        self._link_count += 1
+
+    _OPPOSITE_PORT = {
+        "West": "East",
+        "East": "West",
+        "South": "North",
+        "North": "South",
+    }
 
     def _connect_xy_routers(
         self, weight: int, src_node: int, dst_node: int, dst_port: str
@@ -317,7 +340,14 @@ class CustomMesh(SimpleNetwork):
             assert (src_node, dst_node) in self._custom_non_xy_links
             del self._custom_non_xy_links[(src_node, dst_node)]
 
-        self._connect_routers(latency, weight, src_node, dst_node, dst_port)
+        self._connect_routers(
+            latency,
+            weight,
+            src_node,
+            dst_node,
+            self._OPPOSITE_PORT[dst_port],
+            dst_port,
+        )
 
     def _make_xy_mesh(self):
         # East->West, West->East, North->South, South->North
@@ -365,39 +395,29 @@ class CustomMesh(SimpleNetwork):
                     src,
                     dst,
                 )
-            self._connect_routers(latency, weight, src, dst, None)
+            self._connect_routers(latency, weight, src, dst, None, None)
 
     def _create_rnf_router(self, mesh_router):
         # Create a zero-latency router bridging RNF controllers and mesh router.
-        node_router = Switch(
-            router_id=len(self._routers),
-            int_routing_latency=self._node_router_latency,
-            ext_routing_latency=self._node_router_latency,
-        )
+        node_router = self._make_node_router(len(self._routers))
         node_router._row = mesh_router._row
         node_router._col = mesh_router._col
         node_router._main = False
         self._routers.append(node_router)
 
-        self._int_links.append(
-            SimpleIntLink(
-                link_id=self._link_count,
-                src_node=node_router,
-                dst_node=mesh_router,
-                latency=self._router_link_latency,
+        for src, dst in (
+            (node_router, mesh_router),
+            (mesh_router, node_router),
+        ):
+            self._int_links.append(
+                self._make_simple_int_link(
+                    link_id=self._link_count,
+                    src_node=src,
+                    dst_node=dst,
+                    latency=self._router_link_latency,
+                )
             )
-        )
-        self._link_count += 1
-
-        self._int_links.append(
-            SimpleIntLink(
-                link_id=self._link_count,
-                src_node=mesh_router,
-                dst_node=node_router,
-                latency=self._router_link_latency,
-            )
-        )
-        self._link_count += 1
+            self._link_count += 1
 
         return node_router
 
@@ -463,15 +483,14 @@ class CustomMesh(SimpleNetwork):
                     router = self._create_rnf_router(router)
 
                 for controller in self._iter_node_controllers(node):
-                    self._ext_links.append(
-                        SimpleExtLink(
-                            link_id=self._link_count,
-                            ext_node=controller,
-                            int_node=router,
-                            latency=ext_link_latency,
-                        )
+                    links = self._make_ext_links(
+                        self._link_count,
+                        controller,
+                        router,
+                        ext_link_latency,
                     )
-                    self._link_count += 1
+                    self._ext_links.extend(links)
+                    self._link_count += len(links)
                     controller._row = router._row
                     controller._col = router._col
         else:
@@ -489,15 +508,14 @@ class CustomMesh(SimpleNetwork):
                     router = self._create_rnf_router(router)
 
                 for controller in self._iter_node_controllers(node):
-                    self._ext_links.append(
-                        SimpleExtLink(
-                            link_id=self._link_count,
-                            ext_node=controller,
-                            int_node=router,
-                            latency=ext_link_latency,
-                        )
+                    links = self._make_ext_links(
+                        self._link_count,
+                        controller,
+                        router,
+                        ext_link_latency,
                     )
-                    self._link_count += 1
+                    self._ext_links.extend(links)
+                    self._link_count += len(links)
                     controller._row = router._row
                     controller._col = router._col
 
@@ -657,12 +675,7 @@ class CustomMesh(SimpleNetwork):
 
         # Create all mesh routers.
         self._routers = [
-            Switch(
-                router_id=i,
-                int_routing_latency=self._router_int_latency,
-                ext_routing_latency=self._router_ext_latency,
-            )
-            for i in range(self._num_mesh_routers)
+            self._make_router(i) for i in range(self._num_mesh_routers)
         ]
 
         # Assign helpers later needed by generate_dot.
@@ -697,5 +710,261 @@ class CustomMesh(SimpleNetwork):
         self.routers = self._routers
         self.int_links = self._int_links
         self.ext_links = self._ext_links
+        self._finalize_network()
 
         generate_dot(self, self._num_rows, self._num_cols)
+
+
+class CustomMesh(SimpleNetwork, _CustomMeshBuilder):
+    """Custom mesh topology for CHI stdlib cache hierarchies."""
+
+    def __init__(
+        self,
+        ruby_system,
+        noc_params: NoC_Params,
+        clock_period: float | None = None,
+    ):
+        super().__init__()
+        self._init_mesh(ruby_system, noc_params, clock_period)
+
+    def _make_router(self, router_id):
+        return Switch(
+            router_id=router_id,
+            int_routing_latency=self._router_int_latency,
+            ext_routing_latency=self._router_ext_latency,
+        )
+
+    def _make_node_router(self, router_id):
+        return Switch(
+            router_id=router_id,
+            int_routing_latency=self._node_router_latency,
+            ext_routing_latency=self._node_router_latency,
+        )
+
+    def _make_simple_int_link(self, **kwargs):
+        return SimpleIntLink(**kwargs)
+
+    def _make_ext_links(self, link_id, controller, router, latency):
+        return [
+            SimpleExtLink(
+                link_id=link_id,
+                ext_node=controller,
+                int_node=router,
+                latency=latency,
+            )
+        ]
+
+    def _c2c_link_clock_period(self, src, dst, c2c):
+        # The SimpleNetwork has no clock for the links
+        return self._network_clock_period(src, dst)
+
+    def _c2c_bytes_per_cycle(self, src, dst, c2c):
+        """Bandwidth of a C2C link (width x clock) in bytes per network cycle"""
+        exact = (
+            c2c.width
+            * toFrequency(c2c.clock)
+            * self._network_clock_period(src, dst)
+        )
+        bytes_per_cycle = max(1, round(exact))
+        if abs(bytes_per_cycle - exact) > 0.01 * exact:
+            warn(
+                f"C2C link ({src}, {dst}): {c2c.width} B at {c2c.clock} is "
+                f"{exact:.2f} B per network cycle, rounded to "
+                f"{bytes_per_cycle}."
+            )
+        return bytes_per_cycle
+
+    def _add_int_links(
+        self, latency, weight, src, dst, src_port, dst_port, c2c
+    ):
+        # A C2C link has a single channel for all the vnets
+        extra = (
+            {
+                "serialize_vnets": True,
+                "bandwidth_factor": self._c2c_bytes_per_cycle(
+                    int(src.router_id), int(dst.router_id), c2c
+                ),
+            }
+            if c2c is not None
+            else {}
+        )
+        self._int_links.append(
+            SimpleIntLink(
+                link_id=self._link_count,
+                src_node=src,
+                dst_node=dst,
+                dst_inport=dst_port,
+                latency=latency,
+                weight=weight,
+                **extra,
+            )
+        )
+        self._link_count += 1
+
+    def _finalize_network(self):
+        pass
+
+
+class GarnetCustomMesh(GarnetNetwork, _CustomMeshBuilder):
+    """
+    Custom mesh topology on the Garnet network.
+
+    Between two routers there is one link per CHI channel (req, snp, rsp, dat)
+    if Garnet_Params.per_vnet_links is set. A chip-to-chip link (c2c_links)
+    is a single narrower link for all the channels, with a SerDes unit at
+    each end.
+    """
+
+    def __init__(
+        self,
+        ruby_system,
+        noc_params: NoC_Params,
+        clock_period: float | None = None,
+    ):
+        super().__init__()
+        self._init_mesh(ruby_system, noc_params, clock_period)
+        garnet = noc_params.garnet
+        self._garnet = garnet
+        self._flit_size = (
+            garnet.flit_size
+            if garnet.flit_size is not None
+            else noc_params.cntrl_msg_size + noc_params.data_width
+        )
+        self.ni_flit_size = self._flit_size
+        self.vcs_per_vnet = garnet.vcs_per_vnet
+        self.garnet_deadlock_threshold = garnet.deadlock_threshold
+        # Table routing: links have vnets, and custom links are possible
+        self.routing_algorithm = 0
+        self.num_rows = self._num_rows
+        self._c2c_int_links = []
+
+    def _make_router(self, router_id):
+        return GarnetRouter(
+            router_id=router_id, latency=self._router_int_latency
+        )
+
+    def _make_node_router(self, router_id):
+        raise ValueError(
+            "Node_Params.dedicated_router is not supported by the Garnet "
+            "network."
+        )
+
+    def _make_simple_int_link(self, **kwargs):
+        raise ValueError(
+            "Node_Params.dedicated_router is not supported by the Garnet "
+            "network."
+        )
+
+    def _make_ext_links(self, link_id, controller, router, latency):
+        # One link for all the vnets, or one link per vnet. The links of a
+        # node are connected to its network interface, which sends and receives
+        # the flits of a vnet through the link of the vnet.
+        garnet = self._garnet
+        vnets = (
+            range(int(self.number_of_virtual_networks))
+            if garnet.per_vnet_links and garnet.per_vnet_node_links
+            else [None]
+        )
+        return [
+            GarnetExtLink(
+                link_id=link_id + i,
+                ext_node=controller,
+                int_node=router,
+                latency=latency,
+                supported_vnets=[] if vnet is None else [vnet],
+            )
+            for i, vnet in enumerate(vnets)
+        ]
+
+    def _c2c_link_clock_period(self, src, dst, c2c):
+        return 1.0 / toFrequency(c2c.clock)
+
+    def _add_int_links(
+        self, latency, weight, src, dst, src_port, dst_port, c2c
+    ):
+        common = {
+            "src_node": src,
+            "dst_node": dst,
+            "src_outport": src_port or "",
+            "dst_inport": dst_port or "",
+            "latency": latency,
+            "weight": weight,
+        }
+        if c2c is not None:
+            # One link for all the vnets, with the width and the clock of the
+            # interface. A SerDes unit at each end converts the flits if the
+            # width is not the one of the routers, and a clock domain crossing
+            # is needed if the clock is not the one of the network.
+            router_ids = (int(src.router_id), int(dst.router_id))
+            serdes = c2c.width != self._flit_size
+            cdc = (
+                abs(
+                    self._c2c_link_clock_period(*router_ids, c2c)
+                    - self._network_clock_period(*router_ids)
+                )
+                > 1e-15
+            )
+            link = GarnetIntLink(
+                link_id=self._link_count,
+                width=c2c.width,
+                src_serdes=serdes,
+                dst_serdes=serdes,
+                src_cdc=cdc,
+                dst_cdc=cdc,
+                **common,
+            )
+            self._link_count += 1
+            self._int_links.append(link)
+            if serdes or cdc:
+                self._c2c_int_links.append((link, c2c))
+        else:
+            # A link per vnet, or one for all the vnets (supported_vnets=[])
+            vnets = (
+                range(int(self.number_of_virtual_networks))
+                if self._garnet.per_vnet_links
+                else [None]
+            )
+            for vnet in vnets:
+                self._int_links.append(
+                    GarnetIntLink(
+                        link_id=self._link_count,
+                        supported_vnets=[] if vnet is None else [vnet],
+                        **common,
+                    )
+                )
+                self._link_count += 1
+
+    def _finalize_network(self):
+        # The links of the chip-to-chip interfaces run at the clock of the
+        # interface, and so do their SerDes and clock crossing units
+        flit_size = self._flit_size
+        for link, c2c in self._c2c_int_links:
+            clock_domain = SrcClockDomain(
+                clock=c2c.clock, voltage_domain=VoltageDomain()
+            )
+            link.network_link.clk_domain = clock_domain
+            link.credit_link.clk_domain = clock_domain
+            for end, vtype_net, vtype_credit in (
+                ("src", "OBJECT_LINK", "LINK_OBJECT"),
+                ("dst", "LINK_OBJECT", "OBJECT_LINK"),
+            ):
+                for suffix, target, vtype in (
+                    ("net_bridge", link.network_link, vtype_net),
+                    ("cred_bridge", link.credit_link, vtype_credit),
+                ):
+                    setattr(
+                        link,
+                        f"{end}_{suffix}",
+                        NetworkBridge(
+                            link=target,
+                            vtype=vtype,
+                            width=flit_size,
+                            serdes_latency=c2c.serdes_latency,
+                            cdc_latency=c2c.cdc_latency,
+                            clk_domain=clock_domain,
+                        ),
+                    )
+        # A network interface per node
+        self.netifs = [
+            GarnetNetworkInterface(id=i) for i in range(len(self._ext_links))
+        ]

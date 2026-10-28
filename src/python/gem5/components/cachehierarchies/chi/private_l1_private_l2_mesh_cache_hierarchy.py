@@ -69,6 +69,7 @@ from gem5.components.cachehierarchies.ruby.abstract_ruby_cache_hierarchy import 
 )
 from gem5.components.cachehierarchies.ruby.topologies.custom_mesh import (
     CustomMesh,
+    GarnetCustomMesh,
 )
 from gem5.components.cachehierarchies.ruby.topologies.custom_mesh import (
     NoC_Params as CustomMeshNoC_Params,
@@ -224,31 +225,36 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
         return float(clock.period.value)
 
     @overrides(AbstractCacheHierarchy)
-    @overrides(AbstractCacheHierarchy)
     def incorporate_cache(self, board: AbstractBoard) -> None:
         super().incorporate_cache(board)
         self.ruby_system = RubySystem()
 
         # Ruby's global network.
-        self.ruby_system.network = CustomMesh(
+        use_garnet = self._noc_params.garnet is not None
+        self.ruby_system.network = (
+            GarnetCustomMesh if use_garnet else CustomMesh
+        )(
             ruby_system=self.ruby_system,
             noc_params=self._noc_params,
             clock_period=self._get_network_clock_period(board),
         )
 
-        self.ruby_system.network.physical_vnets_channels = [
-            self._noc_params.req_int_channels,
-            self._noc_params.snp_int_channels,
-            self._noc_params.rsp_int_channels,
-            self._noc_params.dat_int_channels,
-        ]
+        if not use_garnet:
+            # The channels of the SimpleNetwork. Garnet has a link per channel
+            # (see Garnet_Params.per_vnet_links)
+            self.ruby_system.network.physical_vnets_channels = [
+                self._noc_params.req_int_channels,
+                self._noc_params.snp_int_channels,
+                self._noc_params.rsp_int_channels,
+                self._noc_params.dat_int_channels,
+            ]
 
-        self.ruby_system.network.physical_vnets_bandwidth = [
-            self._noc_params.cntrl_msg_size,
-            self._noc_params.cntrl_msg_size,
-            self._noc_params.cntrl_msg_size,
-            self._noc_params.cntrl_msg_size + self._noc_params.data_width,
-        ]
+            self.ruby_system.network.physical_vnets_bandwidth = [
+                self._noc_params.cntrl_msg_size,
+                self._noc_params.cntrl_msg_size,
+                self._noc_params.cntrl_msg_size,
+                self._noc_params.cntrl_msg_size + self._noc_params.data_width,
+            ]
 
         # Network configurations
         # virtual networks: 0=request, 1=snoop, 2=response, 3=data
@@ -360,7 +366,8 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
             (lcn_nodes, lcn_params),
         )
 
-        self.ruby_system.network.setup_buffers()
+        if not use_garnet:
+            self.ruby_system.network.setup_buffers()
 
         # Set up a proxy port for the system_port. Used for load binaries and
         # other functional-only things.

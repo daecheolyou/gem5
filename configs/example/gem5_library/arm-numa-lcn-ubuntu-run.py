@@ -23,13 +23,13 @@
 
 """
 This script boots Ubuntu on an Arm system of two chips (NUMA nodes), each
-with a 2x2 mesh of a CHI interconnect. The meshes are joined in a single
-mesh, so the routers of the facing edges of the chips are linked.
+with a 2x2 mesh of a CHI interconnect. The chips are connected by
+chip-to-chip links.
 
 Each chip has 4 cores, 2 home nodes (HN-Fs) and 2 memory channels. Every
 HN-F is paired with a local coherency node (LCN), as in the HN-S nodes of the
 Arm CMN: the LCN caches the data of the other chip, so the cores do not cross
-the link between the chips for every access to it. Use ``--no-lcn`` to remove the
+the chip-to-chip link for every access to it. Use ``--no-lcn`` to remove the
 LCNs and compare.
 
 The memory is a ``NumaMemory``, one memory per chip. The ``ArmBoard`` tells
@@ -140,13 +140,13 @@ if args.cpu_type == "o3" and args.restore_checkpoint is None:
 #   NUMA node 0:   0 --- 1
 #                  |     |
 #                  2 --- 3
-#                  |     |     <- links between the chips
+#                  |     |     <- chip-to-chip links
 #   NUMA node 1:   4 --- 5
 #                  |     |
 #                  6 --- 7
 #
-# The routers of the edges of the NUMA nodes that face each other are linked
-# by the mesh (2-4 and 3-5).
+# By default, the routers of the edges of the NUMA nodes that face each other
+# are connected by chip-to-chip links (2-4 and 3-5).
 NUM_NUMA_NODES = 2
 ROUTERS_PER_NODE = 4
 CORES = [router for router in range(NUM_NUMA_NODES * ROUTERS_PER_NODE)]
