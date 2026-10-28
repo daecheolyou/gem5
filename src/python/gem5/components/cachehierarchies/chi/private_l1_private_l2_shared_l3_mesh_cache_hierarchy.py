@@ -41,10 +41,7 @@ from m5.params import NULL
 from gem5.components.boards.abstract_board import AbstractBoard
 
 from ..address_hash import get_power_of_two_bits
-from .nodes.directory import (
-    BaseDirectory,
-    CachedDirectory,
-)
+from .nodes.directory import CachedDirectory
 from .nodes.hnf import CHI_HNF
 from .private_l1_private_l2_mesh_cache_hierarchy import (
     CustomMeshNoC_Params,
@@ -87,34 +84,34 @@ class PrivateL1PrivateL2SharedL3MeshCacheHierarchy(
         self, board: AbstractBoard, num_hnfs: int
     ) -> list[CHI_HNF]:
         hnfs = []
-        mem_ranges = list(board.get_mem_ranges())
-        cache_line_size = board.get_cache_line_size()
-        block_bits = get_power_of_two_bits(cache_line_size, "Cache-line size")
-        if self._l3_index_start_bit is None:
-            index_start_bit = block_bits + get_power_of_two_bits(
-                num_hnfs, "Number of HNFs"
+        block_bits = get_power_of_two_bits(
+            board.get_cache_line_size(), "Cache-line size"
+        )
+        if (
+            self._l3_index_start_bit is not None
+            and self._l3_index_start_bit < block_bits
+        ):
+            raise ValueError(
+                "L3 index start bit must not overlap the cache-line offset"
             )
-        else:
-            index_start_bit = self._l3_index_start_bit
-            if index_start_bit < block_bits:
-                raise ValueError(
-                    "L3 index start bit must not overlap the cache-line "
-                    "offset"
+        # Every HNF/L3 slice has its own address ranges.
+        for idx, (ranges, num_interleaved) in enumerate(
+            self._get_hnf_addr_ranges(board, num_hnfs)
+        ):
+            if self._l3_index_start_bit is None:
+                # The index starts above the bits that select the HNF
+                index_start_bit = block_bits + get_power_of_two_bits(
+                    num_interleaved, "Number of HNFs"
                 )
-        for idx in range(num_hnfs):
+            else:
+                index_start_bit = self._l3_index_start_bit
+
             ll_cache = RubyCache(
                 size=self._l3_size,
                 assoc=self._l3_assoc,
                 dataAccessLatency=10,
                 tagAccessLatency=2,
                 start_index_bit=index_start_bit,
-            )
-            ranges = BaseDirectory.create_addr_ranges(
-                num_directories=num_hnfs,
-                dir_idx=idx,
-                mem_ranges=mem_ranges,
-                cache_line_size=cache_line_size,
-                hashing_class=self._noc_params.hnf_hash,
             )
 
             directory = CachedDirectory(
@@ -128,10 +125,7 @@ class PrivateL1PrivateL2SharedL3MeshCacheHierarchy(
             directory.ruby_system = self.ruby_system
 
             hnf = CHI_HNF(self.ruby_system, directory)
-            downstream_nodes = self.snf_nodes + getattr(
-                self, "snf_boot_nodes", []
-            )
-            hnf.setDownstreamNodes(downstream_nodes)
+            hnf.setDownstreamNodes(self._get_hnf_downstream_nodes(idx))
             hnfs.append(hnf)
 
         return hnfs

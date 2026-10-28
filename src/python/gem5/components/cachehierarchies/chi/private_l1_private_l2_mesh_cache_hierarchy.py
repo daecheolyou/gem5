@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Hyundai Motor Company. All rights reserved.
 # Copyright (c) 2026 Arm Limited
 # All rights reserved.
 #
@@ -33,6 +34,7 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+from dataclasses import dataclass
 from typing import (
     List,
     Optional,
@@ -41,11 +43,13 @@ from typing import (
 
 from m5.objects import (
     NULL,
+    RubyCache,
     RubyPortProxy,
     RubySequencer,
     RubySystem,
 )
 from m5.objects.SubSystem import SubSystem
+from m5.params import AddrRange
 
 from gem5.coherence_protocol import CoherenceProtocol
 from gem5.utils.requires import requires
@@ -97,10 +101,44 @@ from .nodes.snf import (
 )
 
 
+@dataclass
+class _NumaLayout:
+    """The NUMA node of every CHI node, and the memory ranges of every
+    NUMA node. See PrivateL1PrivateL2MeshCacheHierarchy for the rules."""
+
+    num_nodes: int
+    # memory_ranges[n] is the list of ranges of the main memory of NUMA node n
+    memory_ranges: list[list[AddrRange]]
+    # node_ranges[n] is the list of ranges owned by NUMA node n: the main
+    # memory, plus other memories (e.g., the boot memory) for NUMA node 0
+    node_ranges: list[list[AddrRange]]
+    # The NUMA node of the i-th node of each type
+    rnf: list[int]
+    hnf: list[int]
+    snf: list[int]
+    rni: list[int]
+
+
 class PrivateL1PrivateL2MeshCacheHierarchy(
     AbstractRubyCacheHierarchy, AbstractTwoLevelCacheHierarchy
 ):
-    """A CHI private L1/private L2 hierarchy wired with a configurable mesh."""
+    """A CHI private L1/private L2 hierarchy wired with a configurable mesh.
+
+    **NUMA support**
+
+    The nodes can be split in multiple NUMA nodes by setting
+    ``Node_Params.numa_nodes`` for the RNF, HNF and SNF_MainMem nodes (and
+    optionally for the RNI_DMA nodes, which default to NUMA node 0).
+
+    * The memory ranges of the NUMA nodes are the ones of the memory of the
+      board, when it is split in NUMA nodes (``NumaMemory``). Otherwise, they
+      are the first ``N`` ranges returned by ``board.get_mem_ranges()``, i.e.,
+      range ``n`` is owned by NUMA node ``n``. Any further range (e.g., the
+      boot memory) is owned by NUMA node 0.
+    * Every NUMA node has its own HNFs (interleaved over the ranges of the
+      node with the address hash of the NoC parameters, ``hnf_hash``) and
+      SNFs.
+    """
 
     def __init__(
         self,
@@ -125,6 +163,7 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
 
         self._noc_params = noc_params
         self._node_params: dict[CHI_NodeType, Node_Params] = {}
+        self._numa: _NumaLayout | None = None
 
     def add_nodes(self, node_params: Node_Params):
         self._node_params[node_params.node_type] = node_params
@@ -186,6 +225,14 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
         snf_params = self._get_node_params(CHI_NodeType.CHI_SNF_MainMem)
         snf_boot_params = self._get_node_params(CHI_NodeType.CHI_SNF_BootMem)
         rni_params = self._get_node_params(CHI_NodeType.CHI_RNI_DMA)
+
+        self._numa = self._create_numa_layout(
+            board,
+            rnf_params,
+            hnf_params,
+            snf_params,
+            rni_params,
+        )
 
         num_hnfs = hnf_params.num_nodes()
         num_rnfs = rnf_params.num_nodes()
@@ -346,19 +393,197 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
                     ctrl.snoop_latency = outbound_latency
                     ctrl.data_latency = outbound_latency
 
+    def _create_numa_layout(
+        self,
+        board: AbstractBoard,
+        rnf_params: Node_Params,
+        hnf_params: Node_Params,
+        snf_params: Node_Params,
+        rni_params: Node_Params | None,
+    ) -> _NumaLayout | None:
+        """Validate the NUMA configuration of the nodes, if any.
+
+        :returns: The NUMA layout or None if the nodes are not split in
+                  NUMA nodes.
+        """
+        mandatory = (rnf_params, hnf_params, snf_params)
+        if not any(p.numa_nodes is not None for p in mandatory):
+            return None
+
+        if any(p.numa_nodes is None for p in mandatory):
+            raise ValueError(
+                "To define NUMA nodes, Node_Params.numa_nodes must be set "
+                "for the RNF, HNF and SNF_MainMem nodes."
+            )
+
+        optional = (rni_params,)
+        for params in mandatory + tuple(p for p in optional if p):
+            if params.numa_nodes is None:
+                continue
+            if len(params.numa_nodes) != params.num_nodes():
+                raise ValueError(
+                    f"{params.node_type.name}: numa_nodes must have one "
+                    f"entry per node ({len(params.numa_nodes)} entries for "
+                    f"{params.num_nodes()} nodes)."
+                )
+
+        num_numa_nodes = (
+            max(max(int(n) for n in p.numa_nodes) for p in mandatory) + 1
+        )
+        for params in mandatory + tuple(p for p in optional if p):
+            if params.numa_nodes is None:
+                continue
+            if any(
+                not 0 <= int(n) < num_numa_nodes for n in params.numa_nodes
+            ):
+                raise ValueError(
+                    f"{params.node_type.name}: NUMA node ids must be in "
+                    f"[0, {num_numa_nodes})."
+                )
+
+        for numa_node in range(num_numa_nodes):
+            for params in (hnf_params, snf_params):
+                count = [int(n) for n in params.numa_nodes].count(numa_node)
+                if count < 1:
+                    raise ValueError(
+                        f"NUMA node {numa_node} has no "
+                        f"{params.node_type.name} node."
+                    )
+
+        mem_ranges = list(board.get_mem_ranges())
+        memory_ranges = self._get_numa_memory_ranges(
+            board, mem_ranges, num_numa_nodes
+        )
+        node_ranges = [list(ranges) for ranges in memory_ranges]
+        # Other memories (e.g., boot memory) belong to NUMA node 0
+        known = {(int(r.start), r.size()) for rs in memory_ranges for r in rs}
+        node_ranges[0].extend(
+            r for r in mem_ranges if (int(r.start), r.size()) not in known
+        )
+
+        def numa_nodes_of(params, default=0):
+            if params is None:
+                return []
+            if params.numa_nodes is None:
+                return [default] * params.num_nodes()
+            return [int(n) for n in params.numa_nodes]
+
+        return _NumaLayout(
+            num_nodes=num_numa_nodes,
+            memory_ranges=memory_ranges,
+            node_ranges=node_ranges,
+            rnf=numa_nodes_of(rnf_params),
+            hnf=numa_nodes_of(hnf_params),
+            snf=numa_nodes_of(snf_params),
+            rni=numa_nodes_of(rni_params),
+        )
+
+    @staticmethod
+    def _get_numa_memory_ranges(
+        board: AbstractBoard, mem_ranges: list[AddrRange], num_numa_nodes: int
+    ) -> list[list[AddrRange]]:
+        """The ranges of the main memory of every NUMA node.
+
+        They are the ones of the memory of the board when it is split in NUMA
+        nodes (see ``NumaMemory``). Otherwise, the memory range ``n`` of the
+        board belongs to NUMA node ``n``, and the other ranges (e.g., boot
+        memory) are not part of the main memory of any NUMA node.
+        """
+        get_memory = getattr(board, "get_memory", None)
+        memory_ranges = (
+            get_memory().get_numa_node_ranges() if get_memory else None
+        )
+        if memory_ranges is not None:
+            if len(memory_ranges) != num_numa_nodes:
+                raise ValueError(
+                    f"The memory of the board has {len(memory_ranges)} NUMA "
+                    f"nodes, but the CHI nodes are split in {num_numa_nodes}."
+                )
+            return [list(ranges) for ranges in memory_ranges]
+
+        if len(mem_ranges) < num_numa_nodes:
+            raise ValueError(
+                f"{num_numa_nodes} NUMA nodes require at least "
+                f"{num_numa_nodes} memory ranges, but the board has "
+                f"{len(mem_ranges)}."
+            )
+        return [[r] for r in mem_ranges[:num_numa_nodes]]
+
+    def _get_hnf_addr_ranges(
+        self, board: AbstractBoard, num_hnfs: int
+    ) -> list[tuple[list[AddrRange], int]]:
+        """Address ranges of every HNF and the number of HNFs they are
+        interleaved with.
+
+        Without NUMA nodes all the HNFs are interleaved over all the memory
+        ranges. With NUMA nodes, the HNFs of a NUMA node are interleaved over
+        the memory ranges of that NUMA node only.
+        """
+        line_size = board.get_cache_line_size()
+        if self._numa is None:
+            mem_ranges = list(board.get_mem_ranges())
+            return [
+                (
+                    BaseDirectory.create_addr_ranges(
+                        num_directories=num_hnfs,
+                        dir_idx=idx,
+                        mem_ranges=mem_ranges,
+                        cache_line_size=line_size,
+                        hashing_class=self._noc_params.hnf_hash,
+                    ),
+                    num_hnfs,
+                )
+                for idx in range(num_hnfs)
+            ]
+
+        hnf_ranges = []
+        for numa_node in self._numa.hnf:
+            num_in_node = self._numa.hnf.count(numa_node)
+            # Index among the HNFs of the same NUMA node
+            idx_in_node = len(
+                [
+                    n
+                    for n in self._numa.hnf[: len(hnf_ranges)]
+                    if n == numa_node
+                ]
+            )
+            hnf_ranges.append(
+                (
+                    BaseDirectory.create_addr_ranges(
+                        num_directories=num_in_node,
+                        dir_idx=idx_in_node,
+                        mem_ranges=self._numa.node_ranges[numa_node],
+                        cache_line_size=line_size,
+                        hashing_class=self._noc_params.hnf_hash,
+                    ),
+                    num_in_node,
+                )
+            )
+        return hnf_ranges
+
+    def _get_hnf_downstream_nodes(self, hnf_idx: int) -> list:
+        """The SNFs that serve the memory of the given HNF."""
+        snf_nodes = self.snf_nodes
+        boot_nodes = getattr(self, "snf_boot_nodes", [])
+        if self._numa is None:
+            return snf_nodes + boot_nodes
+
+        numa_node = self._numa.hnf[hnf_idx]
+        nodes = [
+            snf
+            for snf, snf_numa_node in zip(snf_nodes, self._numa.snf)
+            if snf_numa_node == numa_node
+        ]
+        # Boot memory belongs to NUMA node 0
+        return nodes + (boot_nodes if numa_node == 0 else [])
+
     def _create_hnfs(
         self, board: AbstractBoard, num_hnfs: int
     ) -> list[CHI_HNF]:
         hnfs = []
-        mem_ranges = list(board.get_mem_ranges())
-        for idx in range(num_hnfs):
-            ranges = BaseDirectory.create_addr_ranges(
-                num_directories=num_hnfs,
-                dir_idx=idx,
-                mem_ranges=mem_ranges,
-                cache_line_size=board.get_cache_line_size(),
-                hashing_class=self._noc_params.hnf_hash,
-            )
+        for idx, (ranges, _) in enumerate(
+            self._get_hnf_addr_ranges(board, num_hnfs)
+        ):
             directory = SimpleDirectory(
                 self.ruby_system.network,
                 cache_line_size=board.get_cache_line_size(),
@@ -368,10 +593,7 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
             directory.ruby_system = self.ruby_system
 
             hnf = CHI_HNF(self.ruby_system, directory)
-            downstream_nodes = self.snf_nodes + getattr(
-                self, "snf_boot_nodes", []
-            )
-            hnf.setDownstreamNodes(downstream_nodes)
+            hnf.setDownstreamNodes(self._get_hnf_downstream_nodes(idx))
 
             hnfs.append(hnf)
 
@@ -450,11 +672,59 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
             dcache.downstream_destinations = [l2]
             icache.downstream_destinations = [l2]
 
+            if self._numa is not None:
+                core.set_numa_node_id(self._numa.rnf[core_num])
             rnf.setDownstreamNodes(self.hnf_nodes)
 
             rnfs.append(rnf)
 
         return rnfs
+
+    def _order_mem_ports_by_numa_node(
+        self, mem_ports: list, num_snfs: int
+    ) -> list:
+        """Order the memory ports so that the i-th SNF gets a port of its own
+        NUMA node. The ports that are not in the main memory ranges of any
+        NUMA node (e.g., boot memory) are placed last."""
+
+        def starts_of(rng):
+            # A memory spread over several ranges is interleaved over all of
+            # them with a sparse range
+            return [int(r.start) for r in getattr(rng, "ranges", [rng])]
+
+        def in_ranges(rng, mem_ranges):
+            return all(
+                any(
+                    int(r.start) <= start < int(r.start) + r.size()
+                    for r in mem_ranges
+                )
+                for start in starts_of(rng)
+            )
+
+        main_ranges = self._numa.memory_ranges
+        ports_per_node = [[] for _ in main_ranges]
+        other_ports = []
+        for rng, port in mem_ports:
+            for numa_node, node_ranges in enumerate(main_ranges):
+                if in_ranges(rng, node_ranges):
+                    ports_per_node[numa_node].append((rng, port))
+                    break
+            else:
+                other_ports.append((rng, port))
+
+        for numa_node, ports in enumerate(ports_per_node):
+            expected = self._numa.snf.count(numa_node)
+            if len(ports) != expected:
+                raise ValueError(
+                    f"NUMA node {numa_node} has {expected} SNF nodes but "
+                    f"{len(ports)} memory ports in its memory ranges "
+                    f"{main_ranges[numa_node]}."
+                )
+
+        ordered = [
+            ports_per_node[numa_node].pop(0) for numa_node in self._numa.snf
+        ]
+        return ordered + other_ports
 
     def _create_snfs(
         self,
@@ -470,6 +740,9 @@ class PrivateL1PrivateL2MeshCacheHierarchy(
                 f"Defining {num_snfs + num_boot_snfs} CHI_SNF nodes with "
                 f"{len(mem_ports)} memory ports."
             )
+
+        if self._numa is not None:
+            mem_ports = self._order_mem_ports_by_numa_node(mem_ports, num_snfs)
 
         snfs_main = []
         snfs_boots = []

@@ -184,6 +184,11 @@ class Node_Params:
     'outbound_link_latency` is instead used to set enqueueing
     latencies in SLICC when the controller within the node
     is forwarding a message
+
+    'numa_nodes' optionally assigns each node to a NUMA node. It must have one
+    entry per node, in the same order the nodes are mapped to routers, i.e.
+    'numa_nodes[i]' is the NUMA node of the i-th node of this type. When
+    left undefined, the node is not part of any NUMA configuration.
     """
 
     node_type: CHI_NodeType
@@ -192,6 +197,7 @@ class Node_Params:
     dedicated_router: bool = False
     inbound_link_latency: int | None = None
     outbound_link_latency: int | None = None
+    numa_nodes: list[int] | None = None
 
     def num_nodes(self) -> int:
         """Derive node count from Node_Params placement metadata."""
@@ -199,6 +205,15 @@ class Node_Params:
         if self.num_nodes_per_router < 0:
             raise ValueError("num_nodes_per_router must be >= 0.")
         return len(self.router_list) * self.num_nodes_per_router
+
+    def numa_node_of(self, idx: int) -> int:
+        """Return the NUMA node of the idx-th node of this type."""
+
+        if self.numa_nodes is None:
+            raise ValueError(
+                f"{self.node_type.name} has no NUMA nodes configured."
+            )
+        return int(self.numa_nodes[idx])
 
 
 class CHI_Node(SubSystem):
